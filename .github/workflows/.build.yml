@@ -1,0 +1,441 @@
+name: Build QuestCraft
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p src/main/java/com/questcraft/currency
+          mkdir -p src/main/java/com/questcraft/quest
+          mkdir -p src/main/java/com/questcraft/merchant
+          mkdir -p src/main/java/com/questcraft/client
+          mkdir -p src/main/resources/assets/questcraft/lang
+          mkdir -p .github/workflows
+
+          cat > settings.gradle <<'EOF'
+          rootProject.name = 'questcraft'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.11
+          loader_version=0.18.1
+          fabric_version=0.141.6+1.21.11
+
+          mod_version=0.1.0
+          maven_group=com.questcraft
+          archives_base_name=questcraft
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+              mavenCentral()
+              maven { url = 'https://maven.fabricmc.net/' }
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property 'version', project.version
+
+              filesMatching('fabric.mod.json') {
+                  expand 'version': project.version
+              }
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "questcraft",
+            "version": "${version}",
+            "name": "QuestCraft",
+            "description": "Quests, currency, merchants and player statistics in one mod.",
+            "authors": ["QuestCraft"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": [
+                "com.questcraft.QuestCraft"
+              ],
+              "client": [
+                "com.questcraft.client.QuestCraftClient"
+              ]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.1",
+              "minecraft": "1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > src/main/java/com/questcraft/QuestCraft.java <<'EOF'
+          package com.questcraft;
+
+          import com.questcraft.currency.CurrencySystem;
+          import com.questcraft.quest.QuestSystem;
+          import com.questcraft.merchant.MerchantSystem;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.network.chat.Component;
+
+          public class QuestCraft implements ModInitializer {
+              public static final String MOD_ID = "questcraft";
+
+              @Override
+              public void onInitialize() {
+                  CurrencySystem.init();
+                  QuestSystem.init();
+                  MerchantSystem.init();
+
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
+                      dispatcher.register(Commands.literal("questcraft")
+                          .then(Commands.literal("coins")
+                              .executes(context -> {
+                                  var player = context.getSource().getPlayerOrException();
+                                  int coins = CurrencySystem.getCoins(player.getUUID());
+                                  player.sendSystemMessage(Component.literal(
+                                      "Монеты QuestCraft: " + coins
+                                  ));
+                                  return 1;
+                              })
+                          )
+                      );
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/questcraft/currency/CurrencySystem.java <<'EOF'
+          package com.questcraft.currency;
+
+          import com.google.gson.Gson;
+          import com.google.gson.reflect.TypeToken;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.UUID;
+
+          public class CurrencySystem {
+              private static final Gson GSON = new Gson();
+              private static final Map<UUID, Integer> COINS = new HashMap<>();
+              private static Path saveFile;
+
+              public static void init() {
+                  ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+                      saveFile = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT)
+                          .resolve("questcraft_coins.json");
+                      load();
+                  });
+
+                  ServerLifecycleEvents.SERVER_STOPPING.register(server -> save());
+              }
+
+              public static int getCoins(UUID playerId) {
+                  return COINS.getOrDefault(playerId, 0);
+              }
+
+              public static void addCoins(UUID playerId, int amount) {
+                  if (amount <= 0) {
+                      return;
+                  }
+
+                  COINS.put(playerId, getCoins(playerId) + amount);
+              }
+
+              public static boolean takeCoins(UUID playerId, int amount) {
+                  if (amount <= 0) {
+                      return false;
+                  }
+
+                  int current = getCoins(playerId);
+
+                  if (current < amount) {
+                      return false;
+                  }
+
+                  COINS.put(playerId, current - amount);
+                  return true;
+              }
+
+              private static void load() {
+                  COINS.clear();
+
+                  if (saveFile == null || !Files.exists(saveFile)) {
+                      return;
+                  }
+
+                  try {
+                      String json = Files.readString(saveFile);
+                      Map<String, Integer> data = GSON.fromJson(
+                          json,
+                          new TypeToken<Map<String, Integer>>() {}.getType()
+                      );
+
+                      if (data != null) {
+                          data.forEach((key, value) -> COINS.put(UUID.fromString(key), value));
+                      }
+                  } catch (IOException | RuntimeException ignored) {
+                  }
+              }
+
+              private static void save() {
+                  if (saveFile == null) {
+                      return;
+                  }
+
+                  Map<String, Integer> data = new HashMap<>();
+
+                  COINS.forEach((id, coins) -> data.put(id.toString(), coins));
+
+                  try {
+                      Files.createDirectories(saveFile.getParent());
+                      Files.writeString(saveFile, GSON.toJson(data));
+                  } catch (IOException ignored) {
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/questcraft/quest/QuestSystem.java <<'EOF'
+          package com.questcraft.quest;
+
+          import com.questcraft.currency.CurrencySystem;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.server.level.ServerPlayer;
+
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.UUID;
+
+          public class QuestSystem {
+              private static final Map<UUID, Boolean> COMPLETED = new HashMap<>();
+
+              public static void init() {
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
+                      dispatcher.register(Commands.literal("jamal")
+                          .then(Commands.literal("quest")
+                              .executes(context -> {
+                                  ServerPlayer player = context.getSource().getPlayerOrException();
+                                  player.sendSystemMessage(Component.literal(
+                                      "Джамал: принеси 16 брёвен и сдай их командой /jamal complete"
+                                  ));
+                                  return 1;
+                              })
+                          )
+                          .then(Commands.literal("complete")
+                              .executes(context -> {
+                                  ServerPlayer player = context.getSource().getPlayerOrException();
+                                  UUID id = player.getUUID();
+
+                                  if (COMPLETED.getOrDefault(id, false)) {
+                                      player.sendSystemMessage(Component.literal(
+                                          "Джамал: это задание уже выполнено."
+                                      ));
+                                      return 1;
+                                  }
+
+                                  boolean hasLogs = player.getInventory().countItem(
+                                      net.minecraft.world.item.Items.OAK_LOG
+                                  ) >= 16;
+
+                                  if (!hasLogs) {
+                                      player.sendSystemMessage(Component.literal(
+                                          "Джамал: у тебя нет 16 дубовых брёвен."
+                                      ));
+                                      return 1;
+                                  }
+
+                                  player.getInventory().clearOrCountMatchingItems(
+                                      item -> item.is(net.minecraft.world.item.Items.OAK_LOG),
+                                      16,
+                                      player.inventoryMenu.getCraftSlots()
+                                  );
+
+                                  CurrencySystem.addCoins(id, 250);
+                                  COMPLETED.put(id, true);
+
+                                  player.sendSystemMessage(Component.literal(
+                                      "Джамал: задание выполнено! Ты получил 250 монет."
+                                  ));
+
+                                  return 1;
+                              })
+                          )
+                      );
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/questcraft/merchant/MerchantSystem.java <<'EOF'
+          package com.questcraft.merchant;
+
+          import com.questcraft.currency.CurrencySystem;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.server.level.ServerPlayer;
+
+          public class MerchantSystem {
+              public static void init() {
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
+                      dispatcher.register(Commands.literal("cherrick")
+                          .then(Commands.literal("sell")
+                              .executes(context -> {
+                                  ServerPlayer player = context.getSource().getPlayerOrException();
+
+                                  boolean hasCopper = player.getInventory().countItem(
+                                      net.minecraft.world.item.Items.COPPER_INGOT
+                                  ) >= 16;
+
+                                  if (!hasCopper) {
+                                      player.sendSystemMessage(Component.literal(
+                                          "Черрик: нужно 16 медных слитков."
+                                      ));
+                                      return 1;
+                                  }
+
+                                  player.getInventory().clearOrCountMatchingItems(
+                                      item -> item.is(net.minecraft.world.item.Items.COPPER_INGOT),
+                                      16,
+                                      player.inventoryMenu.getCraftSlots()
+                                  );
+
+                                  CurrencySystem.addCoins(player.getUUID(), 40);
+
+                                  player.sendSystemMessage(Component.literal(
+                                      "Черрик: купил 16 медных слитков за 40 монет."
+                                  ));
+
+                                  return 1;
+                              })
+                          )
+                          .then(Commands.literal("offers")
+                              .executes(context -> {
+                                  context.getSource().sendSuccess(() -> Component.literal(
+                                      "Черрик: 16 медных слитков = 40 монет. Команда: /cherrick sell"
+                                  ), false);
+                                  return 1;
+                              })
+                          )
+                      );
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/questcraft/client/QuestCraftClient.java <<'EOF'
+          package com.questcraft.client;
+
+          import com.questcraft.currency.CurrencySystem;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.network.chat.Component;
+
+          public class QuestCraftClient implements ClientModInitializer {
+              private static boolean hudEnabled = true;
+
+              @Override
+              public void onInitializeClient() {
+                  HudRenderCallback.EVENT.register((graphics, tickDelta) -> {
+                      if (!hudEnabled) {
+                          return;
+                      }
+
+                      Minecraft minecraft = Minecraft.getInstance();
+
+                      if (minecraft.player == null) {
+                          return;
+                      }
+
+                      int coins = CurrencySystem.getCoins(minecraft.player.getUUID());
+
+                      drawLine(graphics, "QuestCraft", 10, 10);
+                      drawLine(graphics, minecraft.player.getName().getString(), 10, 24);
+                      drawLine(graphics, "Монеты: " + coins, 10, 38);
+                  });
+              }
+
+              private static void drawLine(GuiGraphics graphics, String text, int x, int y) {
+                  graphics.drawString(
+                      Minecraft.getInstance().font,
+                      Component.literal(text),
+                      x,
+                      y,
+                      0xFFFFFF,
+                      true
+                  );
+              }
+          }
+          EOF
+
+          cat > src/main/resources/assets/questcraft/lang/ru_ru.json <<'EOF'
+          {
+            "questcraft.command.coins": "Монеты QuestCraft",
+            "questcraft.jamal.quest": "Джамал: принеси 16 брёвен",
+            "questcraft.cherrick.offer": "16 медных слитков = 40 монет"
+          }
+          EOF
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build QuestCraft
+        run: gradle build --stacktrace
+
+      - name: Upload QuestCraft JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuestCraft
+          path: build/libs/*.jar
